@@ -1,15 +1,16 @@
 [profile.default]
 src = "contracts"
-test = "test"
-out = "out"
+test = "test/unit"
+solc_version = "0.8.30"
+evm_version = "cancun"
 optimizer = true
 optimizer_runs = 200
-evm_version = "paris"
-solc_version = "0.8.30"
 
+# Mainnet fork tests: FOUNDRY_PROFILE=fork forge test (needs MAINNET_RPC_URL).
 [profile.fork]
-test = "fork"
-out = "out-fork"
-cache_path = "cache-fork"
-evm_version = "cancun"
-chain_id = 1
+test = "test/fork"
+
+# Curve's ABI is snake_case and immutables here are camelCase, so the naming
+# lints do not apply.
+[lint]
+exclude_lints = ["mixed-case-function", "mixed-case-variable", "screaming-snake-case-immutable", "unwrapped-modifier-logic"]
