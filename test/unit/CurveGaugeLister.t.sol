@@ -4,13 +4,21 @@ pragma solidity 0.8.30;
 import {Test} from "../Test.sol";
 import {CurveGaugeLister} from "../../contracts/CurveGaugeLister.sol";
 import {GaugeControllerAdmin} from "../../contracts/GaugeControllerAdmin.sol";
-import {IERC20, IGaugeValidator, IVotium, ICampaignRemoteManager} from "../../contracts/Interfaces.sol";
+import {
+    IERC20,
+    IGaugeValidator,
+    ILiquidityGauge,
+    IFeeDistributor,
+    IVotium,
+    ICampaignRemoteManager
+} from "../../contracts/Interfaces.sol";
 import {
     MockERC20,
     MockGaugeController,
     MockValidator,
     MockGauge,
     UnreadableGauge,
+    MockFeeDistributor,
     MockVotium,
     MockCampaignRemoteManager,
     NoReceive
@@ -28,7 +36,7 @@ contract CurveGaugeListerTest is Test {
     address internal dao = makeAddr("dao");
     address internal payer = makeAddr("payer");
     address internal keeper = makeAddr("keeper");
-    address internal feeDistributor = makeAddr("feeDistributor");
+    address internal feeDistributor;
     address internal voteMarket = makeAddr("voteMarket");
     address internal campaignManager = makeAddr("campaignManager");
 
@@ -45,6 +53,7 @@ contract CurveGaugeListerTest is Test {
         vm.warp(1_800_000_000);
 
         crvUSD = new MockERC20();
+        feeDistributor = address(new MockFeeDistributor(address(crvUSD)));
         controller = new MockGaugeController(dao);
         router = new GaugeControllerAdmin(address(controller), dao);
         validator = new MockValidator();
@@ -133,6 +142,16 @@ contract CurveGaugeListerTest is Test {
         vm.prank(payer);
         vm.expectRevert(CurveGaugeLister.AlreadyListed.selector);
         lister.list(gauge);
+    }
+
+    function test_list_rejectsUnreadableKillFlag() public {
+        address unreadable = address(new UnreadableGauge());
+        validator.set(unreadable, true);
+        vm.prank(payer);
+        vm.expectRevert("unreadable");
+        lister.list(unreadable);
+        assertEq(_escrow(unreadable), 0, "no escrow");
+        assertEq(crvUSD.balanceOf(payer), 10 * FEE, "no fee taken");
     }
 
     function test_list_revertsIfControllerAlreadyHasGauge() public {
@@ -371,18 +390,27 @@ contract CurveGaugeListerTest is Test {
     }
 
     function test_settle_expiryDoesNotNeedTheGauge() public {
-        address unreadable = address(new UnreadableGauge());
-        validator.set(unreadable, true);
-        _list(unreadable);
+        _list(gauge);
+        vm.mockCall(gauge, abi.encodeCall(ILiquidityGauge.is_killed, ()), hex"");
 
         vm.warp(block.timestamp + WEEK);
         vm.prank(keeper);
-        vm.expectRevert("unreadable");
-        lister.settle(unreadable);
+        vm.expectRevert();
+        lister.settle(gauge);
 
         vm.warp(block.timestamp + 11 * WEEK);
-        _settle(unreadable);
+        _settle(gauge);
         assertEq(crvUSD.balanceOf(feeDistributor), FEE, "forfeited");
+    }
+
+    function test_settle_rejectsDistributorForAnotherToken() public {
+        _list(gauge);
+        MockGauge(gauge).set_killed(true);
+        vm.mockCall(feeDistributor, abi.encodeCall(IFeeDistributor.token, ()), abi.encode(makeAddr("other token")));
+        vm.expectRevert(CurveGaugeLister.FeeDistributorUnavailable.selector);
+        lister.settle(gauge);
+        assertEq(_escrow(gauge), FEE, "escrow intact");
+        assertEq(crvUSD.balanceOf(feeDistributor), 0, "nothing transferred");
     }
 
     // ---------------------------------------------------------- bridge fee

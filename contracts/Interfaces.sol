@@ -25,6 +25,14 @@ interface ILiquidityGauge {
     function is_killed() external view returns (bool);
 }
 
+interface IFeeDistributor {
+    function token() external view returns (address);
+    function is_killed() external view returns (bool);
+    function can_checkpoint_token() external view returns (bool);
+    function last_token_time() external view returns (uint256);
+    function checkpoint_token() external;
+}
+
 /// @notice Votium v2. Pulls `amount` from the caller as an incentive for
 /// `gauge` in the current round.
 interface IVotium {

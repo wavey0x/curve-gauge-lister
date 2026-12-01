@@ -2,7 +2,14 @@
 pragma solidity 0.8.30;
 
 import {GaugeControllerAdmin} from "./GaugeControllerAdmin.sol";
-import {IERC20, IGaugeValidator, ILiquidityGauge, IVotium, ICampaignRemoteManager} from "./Interfaces.sol";
+import {
+    IERC20,
+    IGaugeValidator,
+    ILiquidityGauge,
+    IFeeDistributor,
+    IVotium,
+    ICampaignRemoteManager
+} from "./Interfaces.sol";
 
 /// @title CurveGaugeLister
 /// @notice Adds a Curve gauge to the GaugeController for anyone who pre-funds
@@ -18,8 +25,7 @@ contract CurveGaugeLister {
     /// @notice One tranche matures each PERIOD after listing, so the DAO always
     /// has a full PERIOD to kill a gauge before any of its fee is spent.
     uint256 public constant PERIOD = 1 weeks;
-    /// @notice Fee still held this long after listing goes to the
-    /// FeeDistributor, so a broken venue cannot lock it up forever.
+    /// @notice Fee still held this long after listing becomes due to the FeeDistributor.
     uint256 public constant EXPIRY = 12 weeks;
 
     uint256 private constant BPS = 10_000;
@@ -57,6 +63,8 @@ contract CurveGaugeLister {
 
     error AlreadyListed();
     error UntrustedGauge();
+    error GaugeKilled();
+    error FeeDistributorUnavailable();
     error BadSplit();
     error TokenCallFailed();
     error RefundFailed();
@@ -85,18 +93,19 @@ contract CurveGaugeLister {
     }
 
     /// @notice Pay FEE to add `gauge` to the GaugeController with no weight.
-    /// The gauge must pass the DAO's validator and not be in the controller.
+    /// The gauge must be live, pass the DAO's validator and be new to the controller.
     function list(address gauge) external {
         require(listings[gauge].listedAt == 0, AlreadyListed());
         require(validator.validateGauge(gauge), UntrustedGauge());
+        require(!ILiquidityGauge(gauge).is_killed(), GaugeKilled());
         listings[gauge] = Listing({listedAt: block.timestamp, escrow: FEE});
         require(crvUSD.transferFrom(msg.sender, address(this), FEE), TokenCallFailed());
         router.addGauge(gauge);
         emit Listed(gauge, msg.sender);
     }
 
-    /// @notice What `settle` would do now: the crvUSD it would pay to the
-    /// venues, or forfeit to the FeeDistributor. At most one is nonzero.
+    /// @notice Amount due for release or forfeiture. Settlement also requires
+    /// the receiving venues or FeeDistributor to be available.
     function pending(address gauge) public view returns (uint256 release, uint256 forfeit) {
         Listing memory listing = listings[gauge];
         if (listing.escrow == 0) return (0, 0);
@@ -121,7 +130,7 @@ contract CurveGaugeLister {
         listings[gauge].escrow -= release + forfeit;
 
         if (forfeit != 0) {
-            require(crvUSD.transfer(feeDistributor, forfeit), TokenCallFailed());
+            _forfeit(forfeit);
             emit Forfeited(gauge, forfeit);
         } else if (release != 0) {
             _payVenues(gauge, release);
@@ -132,6 +141,26 @@ contract CurveGaugeLister {
             (bool ok,) = msg.sender.call{value: change}("");
             require(ok, RefundFailed());
         }
+    }
+
+    function _forfeit(uint256 amount) private {
+        IFeeDistributor distributor = IFeeDistributor(feeDistributor);
+        require(
+            distributor.token() == address(crvUSD) && !distributor.is_killed() && distributor.can_checkpoint_token(),
+            FeeDistributorUnavailable()
+        );
+
+        // Curve allocates at most 20 weekly buckets, starting with the week containing its last checkpoint.
+        uint256 lastCheckpoint = distributor.last_token_time();
+        uint256 firstWeek = lastCheckpoint / 1 weeks * 1 weeks;
+        require(
+            lastCheckpoint != 0 && lastCheckpoint <= block.timestamp && block.timestamp - firstWeek <= 20 weeks,
+            FeeDistributorUnavailable()
+        );
+
+        require(crvUSD.transfer(feeDistributor, amount), TokenCallFailed());
+        // Within the public cooldown the next checkpoint picks up the transfer.
+        if (block.timestamp - lastCheckpoint > 1 days) distributor.checkpoint_token();
     }
 
     /// @dev Each venue pulls exactly what it was approved for, so no allowance

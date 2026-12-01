@@ -97,6 +97,22 @@ contract UnreadableGauge {
     }
 }
 
+contract MockFeeDistributor {
+    address public immutable token;
+    bool public constant is_killed = false;
+    bool public constant can_checkpoint_token = true;
+    uint256 public last_token_time = block.timestamp;
+
+    constructor(address token_) {
+        token = token_;
+    }
+
+    function checkpoint_token() external {
+        require(block.timestamp - last_token_time > 1 days, "cooldown");
+        last_token_time = block.timestamp;
+    }
+}
+
 contract MockVotium {
     bool public broken;
     uint256 public deposits;

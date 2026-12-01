@@ -13,6 +13,7 @@ interface Vm {
     function expectRevert(bytes4 selector) external;
     function expectRevert(bytes calldata data) external;
     function expectEmit(address emitter) external;
+    function mockCall(address callee, bytes calldata data, bytes calldata returnData) external;
     function envString(string calldata name) external view returns (string memory);
     function createSelectFork(string calldata url, uint256 blockNumber) external returns (uint256);
 }

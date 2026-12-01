@@ -10,9 +10,9 @@ Not deployed.
 
 | Call | Who | What it does |
 | --- | --- | --- |
-| `list(gauge)` | anyone | Takes 10,000 crvUSD and adds the gauge to the controller at zero weight. The gauge must pass the DAO's GaugeValidator and not be in the controller already. |
+| `list(gauge)` | anyone | Takes 10,000 crvUSD and adds the gauge to the controller as type 0 at zero weight. The gauge must pass the DAO's GaugeValidator, report `is_killed() == false`, and be new to the controller. |
 | `settle(gauge)` | anyone | Pays every matured tranche (2,500 crvUSD per week since listing) to Votium and VoteMarket. If the gauge is killed, or 12 weeks have passed since listing, sends the remainder to the FeeDistributor instead. |
-| `pending(gauge)` | view | What `settle` would pay or forfeit right now. |
+| `pending(gauge)` | view | The amount due for release or forfeiture. Settlement also depends on the receiving contracts being available. |
 
 `settle` is payable: VoteMarket campaigns are created on Arbitrum through a bridge, and the caller pays its fee in ETH. Unused ETH comes straight back, so over-sending is safe. The fee was under 0.002 ETH at the pinned test block.
 
@@ -50,8 +50,10 @@ The campaign manager is the Arbitrum address that manages the VoteMarket campaig
 ## Things to know
 
 - The validator decides what can be listed. It is owned by the DAO and its policies can change. Passing it says a gauge came from a trusted factory, not that its pool is safe.
-- A kill only counts if someone calls `settle` while the gauge is killed.
-- If a venue is down, `settle` reverts and the fee waits. Twelve weeks after listing, anything still held goes to the FeeDistributor, so no fee can be stuck forever.
+- After listing, a kill only counts if someone successfully settles while the gauge is killed.
+- If an incentive venue is down, the fee stays in escrow. At week 12, the remainder becomes due to the FeeDistributor.
+- Forfeiture requires a live crvUSD FeeDistributor with public checkpoints enabled. Its allocator covers 20 weekly buckets starting with the week of its last checkpoint. If that window has elapsed, the fee stays in escrow until the distributor is checkpointed and someone retries settlement. A permanently killed distributor leaves the fee in escrow.
+- Settlement checkpoints the forfeiture immediately when eligible. During the distributor's one-day cooldown, it transfers the crvUSD for allocation at the next checkpoint. That checkpoint still needs to happen within the allocator's window.
 - VoteMarket delivery is asynchronous. A successful `settle` means the reward was bridged, not that the campaign is live on Arbitrum.
 - Votium takes its platform fee out of each deposit.
 

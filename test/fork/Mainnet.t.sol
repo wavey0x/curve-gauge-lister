@@ -4,7 +4,14 @@ pragma solidity 0.8.30;
 import {Test} from "../Test.sol";
 import {CurveGaugeLister} from "../../contracts/CurveGaugeLister.sol";
 import {GaugeControllerAdmin} from "../../contracts/GaugeControllerAdmin.sol";
-import {IERC20, IGaugeValidator, ILiquidityGauge, IVotium, ICampaignRemoteManager} from "../../contracts/Interfaces.sol";
+import {
+    IERC20,
+    IGaugeValidator,
+    ILiquidityGauge,
+    IFeeDistributor,
+    IVotium,
+    ICampaignRemoteManager
+} from "../../contracts/Interfaces.sol";
 
 interface IToken {
     function balanceOf(address) external view returns (uint256);
@@ -24,11 +31,12 @@ interface IController {
     function apply_transfer_ownership() external;
 }
 
-interface IFeeDistributor {
+interface IMainnetFeeDistributor is IFeeDistributor {
     function admin() external view returns (address);
-    function last_token_time() external view returns (uint256);
     function token_last_balance() external view returns (uint256);
-    function checkpoint_token() external;
+    function tokens_per_week(uint256 week) external view returns (uint256);
+    function toggle_allow_checkpoint_token() external;
+    function kill_me() external;
 }
 
 interface IVotiumFees {
@@ -49,7 +57,8 @@ contract MainnetForkTest is Test {
     address internal constant DAO = 0x40907540d8a6C65c637785e8f8B742ae6b0b9968;
     IController internal constant controller = IController(0x2F50D538606Fa9EDD2B11E2446BEb18C9D5846bB);
     IToken internal constant crvUSD = IToken(0xf939E0A03FB07F59A73314E73794Be0E57ac1b4E);
-    IFeeDistributor internal constant feeDistributor = IFeeDistributor(0xD16d5eC345Dd86Fb63C6a9C43c517210F1027914);
+    IMainnetFeeDistributor internal constant feeDistributor =
+        IMainnetFeeDistributor(0xD16d5eC345Dd86Fb63C6a9C43c517210F1027914);
     address internal constant VALIDATOR = 0x888888c34a46d0b2A34e9204e5273208E670e784;
     address internal constant VOTIUM = 0x63942E31E98f1833A234077f47880A66136a2D1e;
     address internal constant CAMPAIGN_REMOTE_MANAGER = 0x53aD4Cd1F1e52DD02aa9FC4A8250A1b74F351CA2;
@@ -142,6 +151,21 @@ contract MainnetForkTest is Test {
         lister.list(GAUGE);
     }
 
+    function test_list_rejectsKilledGaugeBeforeCollectingFee() public {
+        _kill();
+        assertTrue(IGaugeValidator(VALIDATOR).validateGauge(GAUGE), "factory still trusted");
+        vm.startPrank(payer);
+        crvUSD.approve(address(lister), 0);
+        vm.expectRevert(CurveGaugeLister.GaugeKilled.selector);
+        lister.list(GAUGE);
+        vm.stopPrank();
+        assertEq(crvUSD.balanceOf(payer), FEE, "payer kept fee");
+        (uint256 listedAt,) = lister.listings(GAUGE);
+        assertEq(listedAt, 0, "no listing");
+        vm.expectRevert();
+        controller.gauge_types(GAUGE);
+    }
+
     function test_settle_fundsVotiumAndVoteMarket() public {
         _list();
         vm.warp(block.timestamp + 1 weeks);
@@ -195,13 +219,15 @@ contract MainnetForkTest is Test {
         vm.prank(keeper);
         lister.settle{value: 0.01 ether}(GAUGE);
 
-        // A checkpoint just happened, so the distributor's public checkpoint
-        // is in its one-day cooldown. Forfeiture must not depend on it.
+        // Public checkpointing is still in cooldown at exactly one day.
         vm.prank(feeDistributor.admin());
         feeDistributor.checkpoint_token();
         assertEq(feeDistributor.last_token_time(), block.timestamp, "cooldown running");
+        vm.warp(block.timestamp + 1 days);
 
         _kill();
+        uint256 week = block.timestamp / 1 weeks * 1 weeks;
+        uint256 allocatedBefore = feeDistributor.tokens_per_week(week);
         uint256 before = crvUSD.balanceOf(address(feeDistributor));
         vm.prank(keeper);
         lister.settle(GAUGE);
@@ -209,9 +235,83 @@ contract MainnetForkTest is Test {
         assertEq(crvUSD.balanceOf(address(lister)), 0, "escrow empty");
 
         // The distributor counts the forfeited crvUSD at its next checkpoint.
-        vm.warp(block.timestamp + 1 days + 1);
+        vm.warp(block.timestamp + 1);
         feeDistributor.checkpoint_token();
         assertEq(feeDistributor.token_last_balance(), crvUSD.balanceOf(address(feeDistributor)), "accounted");
+        assertEq(feeDistributor.tokens_per_week(week) - allocatedBefore, FEE - TRANCHE, "allocated to veCRV");
+    }
+
+    function _assertForfeitureBlocked() internal {
+        uint256 before = crvUSD.balanceOf(address(feeDistributor));
+        vm.prank(keeper);
+        vm.expectRevert(CurveGaugeLister.FeeDistributorUnavailable.selector);
+        lister.settle(GAUGE);
+        (, uint256 escrow) = lister.listings(GAUGE);
+        assertEq(escrow, FEE, "listing keeps its escrow");
+        assertEq(crvUSD.balanceOf(address(lister)), FEE, "lister keeps its crvUSD");
+        assertEq(crvUSD.balanceOf(address(feeDistributor)), before, "no transfer");
+    }
+
+    function test_expiry_keepsEscrowWhenDistributorIsKilled() public {
+        _list();
+        vm.warp(block.timestamp + 12 weeks);
+        vm.prank(feeDistributor.admin());
+        feeDistributor.kill_me();
+        _assertForfeitureBlocked();
+    }
+
+    function test_kill_waitsForPublicCheckpointingThenAllocates() public {
+        _list();
+        _kill();
+        uint256 week = (block.timestamp / 1 weeks + 1) * 1 weeks;
+        vm.warp(week);
+        address admin = feeDistributor.admin();
+        vm.startPrank(admin);
+        feeDistributor.checkpoint_token();
+        feeDistributor.toggle_allow_checkpoint_token();
+        vm.stopPrank();
+        _assertForfeitureBlocked();
+
+        vm.prank(admin);
+        feeDistributor.toggle_allow_checkpoint_token();
+        vm.warp(week + 1 days + 1);
+        uint256 before = feeDistributor.tokens_per_week(week);
+        vm.prank(keeper);
+        lister.settle(GAUGE);
+        assertEq(feeDistributor.tokens_per_week(week) - before, FEE, "whole fee allocated during settle");
+    }
+
+    function test_expiry_allocatesAllTwentyWeeksAtTheCoverageLimit() public {
+        _list();
+        uint256 firstWeek = (block.timestamp / 1 weeks + 1) * 1 weeks;
+        vm.warp(firstWeek);
+        vm.prank(feeDistributor.admin());
+        feeDistributor.checkpoint_token();
+
+        vm.warp(firstWeek + 20 weeks);
+        vm.prank(keeper);
+        lister.settle(GAUGE);
+        for (uint256 i = 0; i < 20; ++i) {
+            assertEq(feeDistributor.tokens_per_week(firstWeek + i * 1 weeks), FEE / 20, "weekly allocation");
+        }
+    }
+
+    function test_expiry_retriesAfterStaleCheckpointIsRefreshed() public {
+        _list();
+        vm.prank(feeDistributor.admin());
+        feeDistributor.checkpoint_token();
+        uint256 firstWeek = feeDistributor.last_token_time() / 1 weeks * 1 weeks;
+        vm.warp(firstWeek + 20 weeks + 1);
+        _assertForfeitureBlocked();
+
+        feeDistributor.checkpoint_token();
+        uint256 week = block.timestamp / 1 weeks * 1 weeks;
+        uint256 before = feeDistributor.tokens_per_week(week);
+        vm.prank(keeper);
+        lister.settle(GAUGE);
+        vm.warp(block.timestamp + 1 days + 1);
+        feeDistributor.checkpoint_token();
+        assertEq(feeDistributor.tokens_per_week(week) - before, FEE, "whole fee allocated after retry");
     }
 
     function test_dao_keepsFullControlOfTheController() public {
