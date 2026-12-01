@@ -26,9 +26,18 @@ The lister has no owner, no settings and no pause. Its fee, schedule, venues and
 
 ## Deployment
 
-1. Deploy `GaugeControllerAdmin(controller, dao)`.
-2. Deploy `CurveGaugeLister` with the addresses below, the Votium share in basis points, and a campaign manager.
-3. One DAO vote: `controller.commit_transfer_ownership(router)`, `controller.apply_transfer_ownership()`, `router.setAdder(lister, true)`.
+`script/Deploy.s.sol` checks every mainnet dependency, deploys both contracts, reads back every setting, and returns the script for the install vote. It reverts instead of deploying if anything is off.
+
+```sh
+VOTIUM_BPS=6500 CAMPAIGN_MANAGER=<arbitrum address> \
+  forge script script/Deploy.s.sol --rpc-url $MAINNET_RPC_URL --broadcast --account <deployer>
+```
+
+Leave out `--broadcast` for a dry run. `VOTIUM_BPS` is Votium's share of each tranche in basis points; VoteMarket gets the rest.
+
+The install is one DAO vote: pass the returned script to `newVote` on the DAO's Voting app. When it passes, the DAO's Agent hands controller admin to the router and lets the lister add gauges. The fork tests run this exact vote.
+
+On December 1, 2026, Stake DAO's bridge did not have the Curve VoteMarket whitelisted, so the script refuses any split that pays VoteMarket; `VOTIUM_BPS=10000` deploys a Votium-only lister. If the bridge drops VoteMarket after deployment, every `settle` reverts until it is restored, and fees still held at week 12 go to the FeeDistributor.
 
 From then on, DAO votes that administer the controller send their calldata through `router.execute`.
 
@@ -37,7 +46,8 @@ To stop new listings, the DAO calls `router.setAdder(lister, false)`; existing l
 | Dependency | Mainnet address |
 | --- | --- |
 | GaugeController | `0x2F50D538606Fa9EDD2B11E2446BEb18C9D5846bB` |
-| Curve DAO | `0x40907540d8a6C65c637785e8f8B742ae6b0b9968` |
+| Curve DAO (Agent) | `0x40907540d8a6C65c637785e8f8B742ae6b0b9968` |
+| Curve DAO Voting | `0xE478de485ad2fe566d49342Cbd03E49ed7DB3356` |
 | crvUSD | `0xf939E0A03FB07F59A73314E73794Be0E57ac1b4E` |
 | crvUSD FeeDistributor | `0xD16d5eC345Dd86Fb63C6a9C43c517210F1027914` |
 | GaugeValidator | `0x888888c34a46d0b2A34e9204e5273208E670e784` |
@@ -66,4 +76,4 @@ forge test
 FOUNDRY_PROFILE=fork forge test
 ```
 
-The first runs the unit tests against mocks. The second runs the whole system against the real mainnet contracts at a pinned block and needs `MAINNET_RPC_URL` set to an archive node.
+The first runs the unit tests against mocks. The second runs the whole system against the real mainnet contracts at a pinned block and needs `MAINNET_RPC_URL` set to an archive node. Each fork test deploys through the deployment script and installs through a real DAO vote, created and passed by Convex's voter, which held 54% of veCRV at that block. They cover a stableswap-ng gauge, an L2 root gauge and a LlamaLend vault gauge.

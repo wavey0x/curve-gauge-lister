@@ -4,14 +4,9 @@ pragma solidity 0.8.30;
 import {Test} from "../Test.sol";
 import {CurveGaugeLister} from "../../contracts/CurveGaugeLister.sol";
 import {GaugeControllerAdmin} from "../../contracts/GaugeControllerAdmin.sol";
-import {
-    IERC20,
-    IGaugeValidator,
-    ILiquidityGauge,
-    IFeeDistributor,
-    IVotium,
-    ICampaignRemoteManager
-} from "../../contracts/Interfaces.sol";
+import {IGaugeValidator, ILiquidityGauge, IFeeDistributor} from "../../contracts/Interfaces.sol";
+import {Deploy} from "../../script/Deploy.s.sol";
+import {Mainnet} from "../../script/Mainnet.sol";
 
 interface IToken {
     function balanceOf(address) external view returns (uint256);
@@ -48,27 +43,65 @@ interface IGaugeKiller {
     function set_killed(address gauge) external;
 }
 
+interface IKillableGauge {
+    function factory() external view returns (address);
+    function set_killed(bool killed) external;
+}
+
+interface IOwned {
+    function owner() external view returns (address);
+}
+
+interface IAdministered {
+    function admin() external view returns (address);
+}
+
+interface IVoteMarketWhitelist {
+    function setPlatformWhitelist(address platform, bool whitelisted) external;
+}
+
+interface IVoting {
+    function voteTime() external view returns (uint64);
+    function newVote(bytes calldata script, string calldata metadata, bool castVote, bool executesIfDecided)
+        external
+        returns (uint256 voteId);
+    function vote(uint256 voteId, bool inFavor, bool executesIfDecided) external;
+    function executeVote(uint256 voteId) external;
+}
+
 /// @notice The whole system against the real mainnet contracts at a pinned
-/// block: controller, validator, crvUSD, FeeDistributor, Votium and the
-/// VoteMarket bridge. Nothing is mocked; governance is impersonated.
+/// block: controller, validator, crvUSD, FeeDistributor, Votium, the
+/// VoteMarket bridge and the DAO's Voting app. Every test starts from the
+/// deployment script and a real install vote. Later DAO actions are
+/// impersonated.
 contract MainnetForkTest is Test {
     uint256 internal constant FORK_BLOCK = 26_401_019;
 
-    address internal constant DAO = 0x40907540d8a6C65c637785e8f8B742ae6b0b9968;
-    IController internal constant controller = IController(0x2F50D538606Fa9EDD2B11E2446BEb18C9D5846bB);
-    IToken internal constant crvUSD = IToken(0xf939E0A03FB07F59A73314E73794Be0E57ac1b4E);
-    IMainnetFeeDistributor internal constant feeDistributor =
-        IMainnetFeeDistributor(0xD16d5eC345Dd86Fb63C6a9C43c517210F1027914);
-    address internal constant VALIDATOR = 0x888888c34a46d0b2A34e9204e5273208E670e784;
-    address internal constant VOTIUM = 0x63942E31E98f1833A234077f47880A66136a2D1e;
-    address internal constant CAMPAIGN_REMOTE_MANAGER = 0x53aD4Cd1F1e52DD02aa9FC4A8250A1b74F351CA2;
-    address internal constant VOTEMARKET = 0x8c2c5A295450DDFf4CB360cA73FCCC12243D14D9;
+    address internal constant DAO = Mainnet.DAO;
+    IController internal constant controller = IController(Mainnet.CONTROLLER);
+    IToken internal constant crvUSD = IToken(Mainnet.CRVUSD);
+    IMainnetFeeDistributor internal constant feeDistributor = IMainnetFeeDistributor(Mainnet.FEE_DISTRIBUTOR);
+    IVoting internal constant voting = IVoting(Mainnet.VOTING);
+    address internal constant VALIDATOR = Mainnet.VALIDATOR;
+    address internal constant VOTIUM = Mainnet.VOTIUM;
+    address internal constant CAMPAIGN_REMOTE_MANAGER = Mainnet.CAMPAIGN_REMOTE_MANAGER;
     /// @dev Where the bridge locks crvUSD that it has sent to Arbitrum.
     address internal constant BRIDGE_VAULT = 0x96006425Da428E45c282008b00004a00002B345e;
+    /// @dev Convex's veCRV voter. It holds 54% of veCRV at the pinned block,
+    /// enough to create and pass a DAO vote on its own.
+    address internal constant CONVEX_VOTER = 0x989AEb4d175e16225E39E87d0D97A3360524AD80;
 
-    /// @dev Factory gauges the validator accepts and the controller does not have yet.
+    /// @dev Gauges the validator accepts and the controller does not have yet.
+    /// GAUGE is from the stableswap-ng factory.
     address internal constant GAUGE = 0x9f96B45A2ea3Fea791513aa3A7921d474105B23e;
     address internal constant OTHER_GAUGE = 0xfB389aCa09ddC676fC9D5aC3cfD2Cd133bf44E19;
+    /// @dev A root gauge: the mainnet end of a gauge for an Arbitrum pool.
+    address internal constant ROOT_GAUGE = 0x4eD2ea51f31e226567D63cf009051E6e81c0aF97;
+    address internal constant ROOT_GAUGE_FACTORY = 0xabC000d88f23Bb45525E447528DBF656A9D55bf5;
+    /// @dev The gauge of a LlamaLend lending vault.
+    address internal constant VAULT_GAUGE = 0x173c8B67823a4F7d80cB4D2B4ef375c2137d70cd;
+    address internal constant LLAMALEND_FACTORY = 0xeA6876DDE9e3467564acBeE1Ed5bac88783205E0;
+
     /// @dev Curve's emergency DAO kills gauges through the factory's owner proxy.
     address internal constant EMERGENCY_DAO = 0x467947EE34aF926cF1DCac093870f613C96B1E0c;
     address internal constant GAUGE_OWNER_PROXY = 0xeDA0108D5bB8cdE2ba4A59E22F3Ed5d211C77187;
@@ -88,25 +121,11 @@ contract MainnetForkTest is Test {
     function setUp() public {
         vm.createSelectFork(vm.envString("MAINNET_RPC_URL"), FORK_BLOCK);
 
-        router = new GaugeControllerAdmin(address(controller), DAO);
-        lister = new CurveGaugeLister(
-            IERC20(address(crvUSD)),
-            router,
-            IGaugeValidator(VALIDATOR),
-            address(feeDistributor),
-            IVotium(VOTIUM),
-            6_500,
-            ICampaignRemoteManager(CAMPAIGN_REMOTE_MANAGER),
-            VOTEMARKET,
-            DAO
-        );
-
-        // The three governance actions that install the system.
-        vm.startPrank(DAO);
-        controller.commit_transfer_ownership(address(router));
-        controller.apply_transfer_ownership();
-        router.setAdder(address(lister), true);
-        vm.stopPrank();
+        // The mainnet DAO address stands in for the Arbitrum campaign manager.
+        Deploy script = new Deploy();
+        bytes memory voteScript;
+        (router, lister, voteScript) = script.deploy(6_500, DAO);
+        _passVote(voteScript);
 
         vm.prank(CRVUSD_HOLDER);
         crvUSD.transfer(payer, FEE);
@@ -115,9 +134,112 @@ contract MainnetForkTest is Test {
         vm.deal(keeper, 1 ether);
     }
 
+    /// @dev Create the vote, vote for it, wait out the voting period and
+    /// execute it, all through the DAO's real Voting app and Agent.
+    function _passVote(bytes memory script) internal {
+        vm.startPrank(CONVEX_VOTER);
+        uint256 voteId = voting.newVote(script, "Install the gauge lister", false, false);
+        voting.vote(voteId, true, false);
+        vm.stopPrank();
+        vm.warp(block.timestamp + voting.voteTime() + 1);
+        voting.executeVote(voteId);
+    }
+
     function _list() internal {
         vm.prank(payer);
         lister.list(GAUGE);
+    }
+
+    function test_install_vote() public view {
+        assertEq(controller.admin(), address(router), "router is controller admin");
+        assertTrue(router.isAdder(address(lister)), "lister may add gauges");
+    }
+
+    function test_install_directAdminCallsNowFail() public {
+        vm.prank(DAO);
+        vm.expectRevert();
+        controller.add_gauge(GAUGE, 0, 0);
+    }
+
+    function test_deploy_checksDependencies() public {
+        // The controller now belongs to the router, so a second deployment
+        // is refused before it deploys anything.
+        Deploy script = new Deploy();
+        vm.expectRevert(bytes("controller admin is not the DAO"));
+        script.deploy(6_500, DAO);
+    }
+
+    /// @dev Undo the install so a second deployment can be checked.
+    function _returnAdminToDao() internal {
+        vm.startPrank(address(router));
+        controller.commit_transfer_ownership(DAO);
+        controller.apply_transfer_ownership();
+        vm.stopPrank();
+    }
+
+    function test_deploy_rejectsBadParameters() public {
+        _returnAdminToDao();
+        Deploy script = new Deploy();
+        vm.expectRevert(bytes("Votium share above 100%"));
+        script.deploy(10_001, DAO);
+        vm.expectRevert(bytes("no campaign manager"));
+        script.deploy(6_500, address(0));
+    }
+
+    /// @dev Stake DAO has since taken this VoteMarket off the bridge's
+    /// whitelist, as here. A lister that pays VoteMarket is then refused; a
+    /// Votium-only lister never calls the bridge and still deploys.
+    function test_deploy_checksOnlyTheVenuesItPays() public {
+        _returnAdminToDao();
+        vm.prank(IOwned(CAMPAIGN_REMOTE_MANAGER).owner());
+        IVoteMarketWhitelist(CAMPAIGN_REMOTE_MANAGER).setPlatformWhitelist(Mainnet.VOTEMARKET, false);
+
+        Deploy script = new Deploy();
+        vm.expectRevert(bytes("VoteMarket is not whitelisted"));
+        script.deploy(6_500, DAO);
+        (, CurveGaugeLister votiumOnly,) = script.deploy(10_000, DAO);
+        assertEq(votiumOnly.votiumBps(), 10_000, "Votium-only lister deployed");
+    }
+
+    // ------------------------------------------------------- other gauge kinds
+
+    function test_rootGauge_listSettleKill() public {
+        assertEq(IKillableGauge(ROOT_GAUGE).factory(), ROOT_GAUGE_FACTORY, "root gauge factory");
+        _listSettleKill(ROOT_GAUGE, IOwned(ROOT_GAUGE_FACTORY).owner());
+    }
+
+    function test_vaultGauge_listSettleKill() public {
+        assertEq(IKillableGauge(VAULT_GAUGE).factory(), LLAMALEND_FACTORY, "LlamaLend factory");
+        _listSettleKill(VAULT_GAUGE, IAdministered(LLAMALEND_FACTORY).admin());
+    }
+
+    /// @dev List `gauge`, pay its first tranche to both venues, then have its
+    /// factory's kill authority kill it and forfeit the rest.
+    function _listSettleKill(address gauge, address killer) internal {
+        assertTrue(IGaugeValidator(VALIDATOR).validateGauge(gauge), "validator accepts the gauge");
+        vm.prank(payer);
+        lister.list(gauge);
+        assertEq(uint256(int256(controller.gauge_types(gauge))), 0, "added as type 0");
+        assertEq(controller.get_gauge_weight(gauge), 0, "no initial weight");
+
+        vm.warp(block.timestamp + 1 weeks);
+        uint256 votiumFee = TO_VOTIUM * IVotiumFees(VOTIUM).platformFee() / 10_000;
+        uint256 votiumBefore = crvUSD.balanceOf(VOTIUM);
+        uint256 bridgedBefore = crvUSD.balanceOf(BRIDGE_VAULT);
+        vm.prank(keeper);
+        lister.settle{value: 0.01 ether}(gauge);
+        assertEq(crvUSD.balanceOf(VOTIUM) - votiumBefore, TO_VOTIUM - votiumFee, "votium incentive");
+        assertEq(crvUSD.balanceOf(BRIDGE_VAULT) - bridgedBefore, TO_VOTEMARKET, "bridged to votemarket");
+
+        vm.prank(killer);
+        IKillableGauge(gauge).set_killed(true);
+        assertTrue(ILiquidityGauge(gauge).is_killed(), "gauge killed");
+
+        uint256 forfeitedBefore = crvUSD.balanceOf(address(feeDistributor));
+        vm.prank(keeper);
+        lister.settle(gauge);
+        assertEq(crvUSD.balanceOf(address(feeDistributor)) - forfeitedBefore, FEE - TRANCHE, "remainder forfeited");
+        assertEq(crvUSD.balanceOf(address(lister)), 0, "escrow empty");
     }
 
     function _kill() internal {

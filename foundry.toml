@@ -10,7 +10,7 @@ optimizer_runs = 200
 [profile.fork]
 test = "test/fork"
 
-# Curve's ABI is snake_case and immutables here are camelCase, so the naming
-# lints do not apply.
+# Curve's ABI is snake_case, immutables here are camelCase, and Foundry's
+# cheatcode handle is `vm`, so the naming lints do not apply.
 [lint]
-exclude_lints = ["mixed-case-function", "mixed-case-variable", "screaming-snake-case-immutable", "unwrapped-modifier-logic"]
+exclude_lints = ["mixed-case-function", "mixed-case-variable", "screaming-snake-case-immutable", "screaming-snake-case-const", "unwrapped-modifier-logic"]
